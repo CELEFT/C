@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release 版本号（如 26.3.1；留空自动检测最新稳定版）'
+        description: 'Release 版本号（如 26.3.2；留空自动检测最新稳定版）'
         required: false
         default: ''
         type: string
@@ -18,6 +18,7 @@ env:
   MESA_ARCHIVE: https://archive.mesa3d.org
   MESA_GIT: https://gitlab.freedesktop.org/mesa/mesa.git
   RELEASE_TAG: mesa-latest
+  FALLBACK_VERSION: "26.3.2"
 
 jobs:
   prepare:
@@ -28,16 +29,53 @@ jobs:
       - id: pick
         env:
           INPUT: ${{ github.event.inputs.version }}
+          FALLBACK: ${{ env.FALLBACK_VERSION }}
         run: |
-          if [ -n "$INPUT" ]; then
-            VER="$INPUT"
+          set -euo pipefail
+          VER=""
+          if [ -n "${INPUT:-}" ]; then
+            VER="${INPUT#v}"
+            echo "使用手动指定版本: ${VER}"
           else
-            VER=$(curl -s "${{ env.MESA_ARCHIVE }}/" \
-                  | grep -oP 'mesa-\K[0-9]+\.[0-9]+\.[0-9]+(?=\.tar\.xz")' \
-                  | sort -V | tail -1)
-            echo "Auto-detected latest stable: ${VER}"
+            echo "从 ${MESA_ARCHIVE}/ 自动检测最新稳定版..."
+            PAGE=""
+            for i in 1 2 3; do
+              PAGE=$(curl -fsSL --max-time 60 \
+                -A "Mozilla/5.0 (X11; Linux x86_64) Mesa-CI" \
+                "${MESA_ARCHIVE}/" 2>/tmp/curl.err || true)
+              if [ -n "$PAGE" ]; then break; fi
+              echo "第 ${i} 次获取失败: $(cat /tmp/curl.err 2>/dev/null || true)"
+              sleep 3
+            done
+
+            if [ -n "$PAGE" ]; then
+              echo "页面长度: ${#PAGE}"
+              VER=$(echo "$PAGE" | grep -oP 'mesa-\K[0-9]+\.[0-9]+\.[0-9]+(?=\.tar\.xz)' 2>/dev/null | sort -V | tail -1 || true)
+            fi
+
+            if [ -z "$VER" ] && [ -n "$PAGE" ]; then
+              echo "根目录未找到版本，尝试 older-versions/ 子目录..."
+              MAJOR=$(echo "$PAGE" | grep -oP 'older-versions/\K[0-9]+' 2>/dev/null | sort -V | tail -1 || true)
+              if [ -n "$MAJOR" ]; then
+                PAGE2=$(curl -fsSL --max-time 60 \
+                  -A "Mozilla/5.0 (X11; Linux x86_64) Mesa-CI" \
+                  "${MESA_ARCHIVE}/older-versions/${MAJOR}.x/" 2>/dev/null || true)
+                VER=$(echo "$PAGE2" | grep -oP 'mesa-\K[0-9]+\.[0-9]+\.[0-9]+(?=\.tar\.xz)' 2>/dev/null | sort -V | tail -1 || true)
+              fi
+            fi
+
+            if [ -z "$VER" ]; then
+              echo "::warning::自动检测失败，使用回退版本: ${FALLBACK}"
+              VER="${FALLBACK}"
+            fi
+            echo "最终使用版本: ${VER}"
           fi
-          echo "version=${VER}" >> $GITHUB_OUTPUT
+
+          if [ -z "$VER" ]; then
+            echo "::error::版本号为空"
+            exit 1
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -47,29 +85,60 @@ jobs:
         mode: [release, dev]
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 240
-
     steps:
       - name: Resolve target
         id: target
         run: |
+          set -euo pipefail
           if [ "${{ matrix.mode }}" = "release" ]; then
             V="${{ needs.prepare.outputs.version }}"
             V="${V#v}"
-            echo "version=${V}"     >> $GITHUB_OUTPUT
-            echo "source=archive"   >> $GITHUB_OUTPUT
+            if [ -z "$V" ]; then
+              echo "::error::release 模式下 version 为空"
+              exit 1
+            fi
+            echo "version=${V}" >> "$GITHUB_OUTPUT"
+            echo "source=archive" >> "$GITHUB_OUTPUT"
           else
-            echo "version=main"     >> $GITHUB_OUTPUT
-            echo "source=git"       >> $GITHUB_OUTPUT
+            echo "version=main" >> "$GITHUB_OUTPUT"
+            echo "source=git" >> "$GITHUB_OUTPUT"
           fi
 
-      # ── Release：archive 下载 + GPG 校验 ────────────────────
       - name: Download release tarball from archive
         if: matrix.mode == 'release'
         run: |
+          set -euo pipefail
           V="${{ steps.target.outputs.version }}"
-          BASE="${{ env.MESA_ARCHIVE }}/mesa-${V}.tar.xz"
-          wget -q "${BASE}"     -O mesa-source.tar.xz
-          wget -q "${BASE}.sig" -O mesa-source.tar.xz.sig
+          ARCHIVE="${{ env.MESA_ARCHIVE }}"
+          MAJOR="${V%%.*}"
+
+          CANDIDATES=(
+            "${ARCHIVE}/mesa-${V}.tar.xz"
+            "${ARCHIVE}/older-versions/${MAJOR}.x/mesa-${V}.tar.xz"
+          )
+
+          BASE_URL=""
+          for URL in "${CANDIDATES[@]}"; do
+            echo "探测: $URL"
+            if curl -sIfL --max-time 30 "$URL" >/dev/null 2>&1; then
+              echo "  ✓ 可达"
+              BASE_URL="$URL"
+              break
+            else
+              echo "  ✗ 不可达"
+            fi
+          done
+
+          if [ -z "$BASE_URL" ]; then
+            echo "::error::在 archive 中找不到 mesa-${V}.tar.xz"
+            exit 1
+          fi
+
+          echo "下载: $BASE_URL"
+          wget --tries=3 --retry-on-http-error=500,502,503,504 \
+            -O mesa-source.tar.xz "${BASE_URL}"
+          wget --tries=3 --retry-on-http-error=500,502,503,504 \
+            -O mesa-source.tar.xz.sig "${BASE_URL}.sig"
           ls -lh mesa-source.tar.xz mesa-source.tar.xz.sig
 
       - name: Verify GPG signature
@@ -85,11 +154,11 @@ jobs:
       - name: Extract release tarball
         if: matrix.mode == 'release'
         run: |
+          set -euo pipefail
           V="${{ steps.target.outputs.version }}"
           tar -xf mesa-source.tar.xz
           mv "mesa-${V}" mesa-source
 
-      # ── Dev：Git main 克隆 ─────────────────────────────────
       - name: Clone dev source from Git
         if: matrix.mode == 'dev'
         id: clone
@@ -104,20 +173,31 @@ jobs:
         id: ver
         working-directory: mesa-source
         run: |
-          if [ -f VERSION ]; then
-            V=$(tr -d '[:space:]' < VERSION)
+          set -euo pipefail
+          if [ "${{ matrix.mode }}" = "release" ]; then
+            V="${{ steps.target.outputs.version }}"
           else
-            V=$(grep -oP "version\s*:\s*'\K[^']+" meson.build | head -1)
+            if [ -f VERSION ]; then
+              V=$(tr -d '[:space:]' < VERSION)
+            else
+              V=$(grep -oP "version\s*:\s*'\K[^']+" meson.build | head -1 || true)
+            fi
           fi
-          echo "version=${V}" >> $GITHUB_OUTPUT
+          if [ -z "$V" ]; then
+            echo "::error::无法检测 Mesa 版本号 (mode=${{ matrix.mode }})"
+            exit 1
+          fi
+          echo "version=${V}" >> "$GITHUB_OUTPUT"
+          echo "Mesa version: ${V}"
 
       - name: Compose package name
         id: pkg
         run: |
+          V="${{ steps.ver.outputs.version }}"
           if [ "${{ matrix.mode }}" = "release" ]; then
-            echo "name=mesa-release-${{ steps.ver.outputs.version }}-aarch64" >> $GITHUB_OUTPUT
+            echo "name=mesa-release-${V}-aarch64" >> $GITHUB_OUTPUT
           else
-            echo "name=mesa-dev-${{ steps.ver.outputs.version }}-aarch64" >> $GITHUB_OUTPUT
+            echo "name=mesa-dev-${V}-aarch64" >> $GITHUB_OUTPUT
           fi
 
       - name: Install Clang 21 & LLVM 21
@@ -192,17 +272,16 @@ jobs:
           ninja -C build/ -j$(nproc)
           ninja -C build/ install
 
-      # ── 打包 + 元数据 + 自动生成 ICD ─────────────────────────
       - name: Package
         run: |
+          set -euo pipefail
           PKG="${{ steps.pkg.outputs.name }}"
           MODE="${{ matrix.mode }}"
           V="${{ steps.ver.outputs.version }}"
           SRC="${{ steps.target.outputs.source }}"
           MESA_COMMIT="${{ steps.clone.outputs.commit }}"
-          [ -z "$MESA_COMMIT" ] && MESA_COMMIT="tarball"
+          MESA_COMMIT="${MESA_COMMIT:-tarball}"
 
-          # 1. 写入构建信息
           cat > install/BUILD_INFO <<EOF
           Mesa version : ${V}
           Mode         : ${MODE}
@@ -212,25 +291,22 @@ jobs:
           Arch         : aarch64
           EOF
 
-          # 2. 自动生成 Vulkan ICD 配置
           mkdir -p install/share/vulkan/icd.d
           cat > install/share/vulkan/icd.d/freedreno_icd.aarch64.json <<EOF
           {
-              "ICD": {
-                  "api_version": "1.4.368",
-                  "library_arch": "64",
-                  "library_path": "PACKAGE_ROOT/lib/aarch64-linux-gnu/libvulkan_freedreno.so"
-              },
-              "file_format_version": "1.0.1"
+            "ICD": {
+              "api_version": "1.4.368",
+              "library_arch": "64",
+              "library_path": "PACKAGE_ROOT/lib/aarch64-linux-gnu/libvulkan_freedreno.so"
+            },
+            "file_format_version": "1.0.1"
           }
           EOF
 
-          # 3. 重命名目录并打包
           mv install "$PKG"
           tar --owner=0 --group=0 --numeric-owner -cf - "$PKG" | xz -T0 -6 > "${PKG}.tar.xz"
           sha256sum "${PKG}.tar.xz" > "${PKG}.tar.xz.sha256"
 
-          # 4. 写入 Meta 数据
           cat > "meta-${MODE}.txt" <<EOF
           MODE=${MODE}
           VERSION=${V}
@@ -266,21 +342,19 @@ jobs:
         run: |
           R_VER=""; R_PKG=""; R_SIZE=""; R_COMMIT=""
           D_VER=""; D_PKG=""; D_SIZE=""; D_COMMIT=""
-
           for f in artifacts/meta-*.txt; do
             [ -f "$f" ] || continue
-            MODE=$(grep '^MODE='    "$f" | cut -d= -f2-)
-            V=$(   grep '^VERSION=' "$f" | cut -d= -f2-)
-            C=$(   grep '^COMMIT='  "$f" | cut -d= -f2-)
-            P=$(   grep '^PKG='     "$f" | cut -d= -f2-)
-            S=$(   grep '^SIZE='    "$f" | cut -d= -f2-)
+            MODE=$(grep '^MODE=' "$f" | cut -d= -f2- || true)
+            V=$(grep '^VERSION=' "$f" | cut -d= -f2- || true)
+            C=$(grep '^COMMIT=' "$f" | cut -d= -f2- || true)
+            P=$(grep '^PKG=' "$f" | cut -d= -f2- || true)
+            S=$(grep '^SIZE=' "$f" | cut -d= -f2- || true)
             if [ "$MODE" = "release" ]; then
               R_VER="$V"; R_PKG="$P"; R_SIZE="$S"; R_COMMIT="$C"
             else
               D_VER="$V"; D_PKG="$P"; D_SIZE="$S"; D_COMMIT="$C"
             fi
           done
-
           {
             echo "| 项 | Release | Dev |"
             echo "|---|---|---|"
@@ -289,7 +363,7 @@ jobs:
             echo "| Mesa commit | \`$R_COMMIT\` | \`$D_COMMIT\` |"
             echo "| 包大小 | $R_SIZE | $D_SIZE |"
             echo ""
-            echo "**架构**: aarch64  "
+            echo "**架构**: aarch64 "
             echo "**编译器**: clang-21 / LLVM 21"
             echo ""
             echo "---"
@@ -322,7 +396,6 @@ jobs:
           cat body.md
           echo "file=body.md" >> $GITHUB_OUTPUT
 
-      # 强制清空旧的 Release 和 Tag，保证固定 tag 全量覆盖
       - name: Delete existing release and tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
