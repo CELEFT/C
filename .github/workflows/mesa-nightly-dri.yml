@@ -1,4 +1,4 @@
-name: Build Mesa 26.3.3 (Release + Dev)
+name: Build Mesa (Release + Dev)
 
 on:
   schedule:
@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release 版本号（留空自动检测最新稳定版）'
+        description: 'Release 版本号（如 26.3.3；留空自动检测最新稳定版）'
         required: false
-        default: '26.3.3'
+        default: ''
         type: string
 
 permissions:
@@ -27,22 +27,91 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.pick.outputs.version }}
+      mode: ${{ steps.pick.outputs.mode }}
+      trigger: ${{ steps.pick.outputs.trigger }}
     steps:
       - id: pick
         env:
           INPUT: ${{ github.event.inputs.version }}
           FALLBACK: ${{ env.FALLBACK_VERSION }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          TRIGGER="${EVENT_NAME}"
           VER=""
+          MODE=""
+
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "  触发方式 : ${TRIGGER}"
+          echo "  手动输入 : ${INPUT:-<空>}"
+          echo "  回退版本 : ${FALLBACK}"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
           if [ -n "${INPUT:-}" ]; then
             VER="${INPUT#v}"
-            echo "使用手动指定版本: ${VER}"
+            MODE="manual"
+            echo "::notice::[版本识别] 触发=${TRIGGER} | 来源=手动指定 | 版本=${VER}"
           else
-            VER="${FALLBACK}"
-            echo "使用回退版本: ${VER}"
+            echo "::notice::[版本识别] 触发=${TRIGGER} | 来源=自动检测"
+            echo "从 ${MESA_ARCHIVE}/ 自动检测最新稳定版..."
+
+            PAGE=""
+            for i in 1 2 3; do
+              PAGE=$(curl -fsSL --max-time 60 \
+                -A "Mozilla/5.0 (X11; Linux x86_64) Mesa-CI" \
+                "${MESA_ARCHIVE}/" 2>/tmp/curl.err || true)
+              if [ -n "$PAGE" ]; then break; fi
+              echo "第 ${i} 次获取失败: $(cat /tmp/curl.err 2>/dev/null || true)"
+              sleep 3
+            done
+
+            if [ -n "$PAGE" ]; then
+              echo "页面长度: ${#PAGE}"
+              VER=$(echo "$PAGE" \
+                | grep -oP 'mesa-\K[0-9]+\.[0-9]+\.[0-9]+(?=\.tar\.xz)' 2>/dev/null \
+                | sort -V | tail -1 || true)
+            fi
+
+            if [ -z "$VER" ] && [ -n "$PAGE" ]; then
+              echo "根目录未找到版本，尝试 older-versions/ 子目录..."
+              MAJOR=$(echo "$PAGE" \
+                | grep -oP 'older-versions/\K[0-9]+' 2>/dev/null \
+                | sort -V | tail -1 || true)
+              if [ -n "$MAJOR" ]; then
+                PAGE2=$(curl -fsSL --max-time 60 \
+                  -A "Mozilla/5.0 (X11; Linux x86_64) Mesa-CI" \
+                  "${MESA_ARCHIVE}/older-versions/${MAJOR}.x/" 2>/dev/null || true)
+                VER=$(echo "$PAGE2" \
+                  | grep -oP 'mesa-\K[0-9]+\.[0-9]+\.[0-9]+(?=\.tar\.xz)' 2>/dev/null \
+                  | sort -V | tail -1 || true)
+              fi
+            fi
+
+            if [ -n "$VER" ]; then
+              MODE="auto"
+              echo "::notice::[版本识别] 自动检测成功 | 版本=${VER}"
+            else
+              VER="${FALLBACK}"
+              MODE="fallback"
+              echo "::warning::[版本识别] 自动检测失败，回退到默认版本"
+              echo "::notice::[版本识别] 触发=${TRIGGER} | 来源=自动检测失败→回退 | 版本=${VER}"
+            fi
           fi
-          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$VER" ]; then
+            echo "::error::版本号为空"
+            exit 1
+          fi
+
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "  最终结果 : trigger=${TRIGGER} | mode=${MODE} | version=${VER}"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+          {
+            echo "version=${VER}"
+            echo "mode=${MODE}"
+            echo "trigger=${TRIGGER}"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -57,6 +126,10 @@ jobs:
         id: target
         run: |
           set -euo pipefail
+          VERSION_MODE="${{ needs.prepare.outputs.mode }}"
+          TRIGGER="${{ needs.prepare.outputs.trigger }}"
+          echo "::notice::构建目标解析 | trigger=${TRIGGER} | version_mode=${VERSION_MODE}"
+
           if [ "${{ matrix.mode }}" = "release" ]; then
             V="${{ needs.prepare.outputs.version }}"
             V="${V#v}"
@@ -315,15 +388,19 @@ jobs:
           SRC="${{ steps.target.outputs.source }}"
           MESA_COMMIT="${{ steps.clone.outputs.commit }}"
           MESA_COMMIT="${MESA_COMMIT:-tarball}"
+          VERSION_SOURCE="${{ needs.prepare.outputs.mode }}"
+          TRIGGER="${{ needs.prepare.outputs.trigger }}"
 
           cat > install/BUILD_INFO <<EOF
-          Mesa version : ${V}
-          Mode         : ${MODE}
-          Source       : ${SRC}
-          Mesa commit  : ${MESA_COMMIT}
-          Built with   : clang-21 / LLVM 21
-          Wayland      : ${WAYLAND_SCANNER_VERSION:-unknown} (scanner) / ${WAYLAND_PROTOCOLS_VERSION:-unknown} (protocols)
-          Arch         : aarch64
+          Mesa version   : ${V}
+          Mode           : ${MODE}
+          Source         : ${SRC}
+          Mesa commit    : ${MESA_COMMIT}
+          Built with     : clang-21 / LLVM 21
+          Wayland        : ${WAYLAND_SCANNER_VERSION:-unknown} (scanner) / ${WAYLAND_PROTOCOLS_VERSION:-unknown} (protocols)
+          Version source : ${VERSION_SOURCE}
+          Trigger        : ${TRIGGER}
+          Arch           : aarch64
           EOF
 
           mkdir -p install/share/vulkan/icd.d
@@ -349,6 +426,8 @@ jobs:
           COMMIT=${MESA_COMMIT}
           PKG=${PKG}
           SIZE=$(du -h "${PKG}.tar.xz" | cut -f1)
+          VERSION_SOURCE=${VERSION_SOURCE}
+          TRIGGER=${TRIGGER}
           EOF
           echo "--- meta-${MODE}.txt ---"
           cat "meta-${MODE}.txt"
@@ -377,6 +456,7 @@ jobs:
         run: |
           R_VER=""; R_PKG=""; R_SIZE=""; R_COMMIT=""
           D_VER=""; D_PKG=""; D_SIZE=""; D_COMMIT=""
+          R_SRC=""; R_TRIG=""; D_SRC=""; D_TRIG=""
           for f in artifacts/meta-*.txt; do
             [ -f "$f" ] || continue
             MODE=$(grep '^MODE=' "$f" | cut -d= -f2- || true)
@@ -384,10 +464,14 @@ jobs:
             C=$(grep '^COMMIT=' "$f" | cut -d= -f2- || true)
             P=$(grep '^PKG=' "$f" | cut -d= -f2- || true)
             S=$(grep '^SIZE=' "$f" | cut -d= -f2- || true)
+            VSRC=$(grep '^VERSION_SOURCE=' "$f" | cut -d= -f2- || true)
+            TRIG=$(grep '^TRIGGER=' "$f" | cut -d= -f2- || true)
             if [ "$MODE" = "release" ]; then
               R_VER="$V"; R_PKG="$P"; R_SIZE="$S"; R_COMMIT="$C"
+              R_SRC="$VSRC"; R_TRIG="$TRIG"
             else
               D_VER="$V"; D_PKG="$P"; D_SIZE="$S"; D_COMMIT="$C"
+              D_SRC="$VSRC"; D_TRIG="$TRIG"
             fi
           done
           {
@@ -398,7 +482,8 @@ jobs:
             echo "| Mesa commit | \`$R_COMMIT\` | \`$D_COMMIT\` |"
             echo "| 包大小 | $R_SIZE | $D_SIZE |"
             echo ""
-            echo "**架构**: aarch64 "
+            echo "**版本识别**: Release \`${R_SRC:-unknown}\` / \`${R_TRIG:-unknown}\` | Dev \`${D_SRC:-unknown}\` / \`${D_TRIG:-unknown}\`"
+            echo "**架构**: aarch64"
             echo "**编译器**: clang-21 / LLVM 21"
             echo "**Wayland**: scanner 1.26.0 / protocols 1.49 (source)"
             echo "**X11**: libX11 / libxcb (Ubuntu 26.04 最新稳定版)"
@@ -446,7 +531,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: Mesa 26.3.3 Latest (Release + Dev)
+          name: Mesa ${{ needs.prepare.outputs.version }} (Release + Dev)
           make_latest: true
           overwrite_files: true
           fail_on_unmatched_files: false
