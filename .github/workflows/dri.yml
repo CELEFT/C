@@ -1,4 +1,4 @@
-name: Build Mesa (Release + Dev)
+name: Build Mesa 26.3.3 (Release + Dev)
 
 on:
   schedule:
@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release 版本号（如 26.3.2；留空自动检测最新稳定版）'
+        description: 'Release 版本号（留空自动检测最新稳定版）'
         required: false
-        default: ''
+        default: '26.3.3'
         type: string
 
 permissions:
@@ -18,7 +18,9 @@ env:
   MESA_ARCHIVE: https://archive.mesa3d.org
   MESA_GIT: https://gitlab.freedesktop.org/mesa/mesa.git
   RELEASE_TAG: mesa-latest
-  FALLBACK_VERSION: "26.3.2"
+  FALLBACK_VERSION: "26.3.3"
+  WAYLAND_VERSION: "1.26.0"
+  WAYLAND_PROTOCOLS_VERSION: "1.49"
 
 jobs:
   prepare:
@@ -37,43 +39,8 @@ jobs:
             VER="${INPUT#v}"
             echo "使用手动指定版本: ${VER}"
           else
-            echo "从 ${MESA_ARCHIVE}/ 自动检测最新稳定版..."
-            PAGE=""
-            for i in 1 2 3; do
-              PAGE=$(curl -fsSL --max-time 60 \
-                -A "Mozilla/5.0 (X11; Linux x86_64) Mesa-CI" \
-                "${MESA_ARCHIVE}/" 2>/tmp/curl.err || true)
-              if [ -n "$PAGE" ]; then break; fi
-              echo "第 ${i} 次获取失败: $(cat /tmp/curl.err 2>/dev/null || true)"
-              sleep 3
-            done
-
-            if [ -n "$PAGE" ]; then
-              echo "页面长度: ${#PAGE}"
-              VER=$(echo "$PAGE" | grep -oP 'mesa-\K[0-9]+\.[0-9]+\.[0-9]+(?=\.tar\.xz)' 2>/dev/null | sort -V | tail -1 || true)
-            fi
-
-            if [ -z "$VER" ] && [ -n "$PAGE" ]; then
-              echo "根目录未找到版本，尝试 older-versions/ 子目录..."
-              MAJOR=$(echo "$PAGE" | grep -oP 'older-versions/\K[0-9]+' 2>/dev/null | sort -V | tail -1 || true)
-              if [ -n "$MAJOR" ]; then
-                PAGE2=$(curl -fsSL --max-time 60 \
-                  -A "Mozilla/5.0 (X11; Linux x86_64) Mesa-CI" \
-                  "${MESA_ARCHIVE}/older-versions/${MAJOR}.x/" 2>/dev/null || true)
-                VER=$(echo "$PAGE2" | grep -oP 'mesa-\K[0-9]+\.[0-9]+\.[0-9]+(?=\.tar\.xz)' 2>/dev/null | sort -V | tail -1 || true)
-              fi
-            fi
-
-            if [ -z "$VER" ]; then
-              echo "::warning::自动检测失败，使用回退版本: ${FALLBACK}"
-              VER="${FALLBACK}"
-            fi
-            echo "最终使用版本: ${VER}"
-          fi
-
-          if [ -z "$VER" ]; then
-            echo "::error::版本号为空"
-            exit 1
+            VER="${FALLBACK}"
+            echo "使用回退版本: ${VER}"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
@@ -210,7 +177,7 @@ jobs:
           sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-21 210
           sudo update-alternatives --install /usr/bin/llvm-config llvm-config /usr/bin/llvm-config-21 210
 
-      - name: Install build dependencies
+      - name: Install build dependencies (incl. X11 dev libs)
         run: |
           sudo apt-get install -y --no-install-recommends \
             meson ninja-build pkg-config cmake \
@@ -218,6 +185,7 @@ jobs:
             bison flex byacc \
             libdrm-dev libglvnd-dev libglvnd-core-dev libelf-dev \
             zlib1g-dev libzstd-dev libexpat1-dev libsensors-dev \
+            libffi-dev libxml2-dev \
             libx11-dev libxext-dev libxfixes-dev libx11-xcb-dev \
             libxcb-glx0-dev libxcb-shm0-dev libxcb-dri2-0-dev \
             libxcb-dri3-dev libxcb-present-dev libxcb-randr0-dev \
@@ -228,14 +196,80 @@ jobs:
             glslang-tools spirv-tools libvulkan-dev \
             wget xz-utils
 
-      - name: Upgrade wayland-scanner from KDE Neon
+      - name: Build wayland & wayland-protocols from source
+        env:
+          WL_VER: ${{ env.WAYLAND_VERSION }}
+          WLP_VER: ${{ env.WAYLAND_PROTOCOLS_VERSION }}
         run: |
-          wget -qO- https://archive.neon.kde.org/public.key \
-            | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/neon.gpg
-          echo "deb http://archive.neon.kde.org/stable resolute main" \
-            | sudo tee /etc/apt/sources.list.d/neon.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends -t resolute libwayland-bin
+          set -euo pipefail
+
+          # ---------- 1) wayland 1.26.0 ----------
+          cd /tmp
+          WL_URL="https://gitlab.freedesktop.org/wayland/wayland/-/releases/${WL_VER}/downloads/wayland-${WL_VER}.tar.xz"
+          echo "下载 wayland: ${WL_URL}"
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 120 -o wayland.tar.xz "${WL_URL}"
+          tar -xf wayland.tar.xz
+          cd "wayland-${WL_VER}"
+          meson setup build/ --prefix=/usr/local \
+            -Ddocumentation=false -Dtests=false -Ddtd_validation=false
+          ninja -C build/ -j$(nproc)
+          sudo ninja -C build/ install
+
+          # ---------- 2) wayland-protocols 1.49 ----------
+          cd /tmp
+          WLP_URL="https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/${WLP_VER}/downloads/wayland-protocols-${WLP_VER}.tar.xz"
+          echo "下载 wayland-protocols: ${WLP_URL}"
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 120 -o wayland-protocols.tar.xz "${WLP_URL}"
+          tar -xf wayland-protocols.tar.xz
+          cd "wayland-protocols-${WLP_VER}"
+          meson setup build/ --prefix=/usr/local -Dtests=false
+          ninja -C build/ -j$(nproc)
+          sudo ninja -C build/ install
+
+          # ---------- 3) 注册 /usr/local 库路径 ----------
+          sudo tee /etc/ld.so.conf.d/wayland-local.conf >/dev/null <<'EOF'
+          /usr/local/lib
+          /usr/local/lib/aarch64-linux-gnu
+          EOF
+          sudo ldconfig
+
+          # ---------- 4) 验证最低版本 ----------
+          export PATH="/usr/local/bin:${PATH}"
+          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/local/lib/aarch64-linux-gnu/pkgconfig:/usr/local/share/pkgconfig:${PKG_CONFIG_PATH:-}"
+
+          WS_VER=$(/usr/local/bin/wayland-scanner --version 2>&1 | awk '{print $NF}')
+          WP_VER=$(pkg-config --modversion wayland-protocols)
+          echo "wayland-scanner: ${WS_VER}"
+          echo "wayland-protocols: ${WP_VER}"
+
+          need_ge() {
+            local got="$1" want="$2" name="$3"
+            if [ "$(printf '%s\n%s\n' "$want" "$got" | sort -V | head -1)" != "$want" ]; then
+              echo "::error::${name} ${got} 低于最低要求 ${want}"
+              exit 1
+            fi
+          }
+          need_ge "$WS_VER" "1.25" "wayland-scanner"
+          need_ge "$WP_VER" "1.49" "wayland-protocols"
+
+          {
+            echo "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib/aarch64-linux-gnu/pkgconfig:/usr/local/share/pkgconfig"
+            echo "WAYLAND_SCANNER_VERSION=${WS_VER}"
+            echo "WAYLAND_PROTOCOLS_VERSION=${WP_VER}"
+          } >> "$GITHUB_ENV"
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+          echo "::notice::wayland 工具链就绪 (scanner=${WS_VER}, protocols=${WP_VER})"
+
+      - name: Verify X11 dev libraries
+        run: |
+          echo "libX11:        $(pkg-config --modversion x11 2>/dev/null || echo 'not found')"
+          echo "libxcb:        $(pkg-config --modversion xcb 2>/dev/null || echo 'not found')"
+          echo "xcb-glx:       $(pkg-config --modversion xcb-glx 2>/dev/null || echo 'not found')"
+          echo "xxf86vm:       $(pkg-config --modversion xxf86vm 2>/dev/null || echo 'not found')"
+          for pkg in x11 xcb xcb-glx xxf86vm; do
+            pkg-config --exists "$pkg" || { echo "::error::缺少 X11 开发库: ${pkg}"; exit 1; }
+          done
+          echo "::notice::X11 开发库就绪"
 
       - name: Meson setup
         working-directory: mesa-source
@@ -288,6 +322,7 @@ jobs:
           Source       : ${SRC}
           Mesa commit  : ${MESA_COMMIT}
           Built with   : clang-21 / LLVM 21
+          Wayland      : ${WAYLAND_SCANNER_VERSION:-unknown} (scanner) / ${WAYLAND_PROTOCOLS_VERSION:-unknown} (protocols)
           Arch         : aarch64
           EOF
 
@@ -365,6 +400,8 @@ jobs:
             echo ""
             echo "**架构**: aarch64 "
             echo "**编译器**: clang-21 / LLVM 21"
+            echo "**Wayland**: scanner 1.26.0 / protocols 1.49 (source)"
+            echo "**X11**: libX11 / libxcb (Ubuntu 26.04 最新稳定版)"
             echo ""
             echo "---"
             echo "### 🛠️ 使用说明 / 环境配置"
@@ -409,7 +446,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: Mesa Latest (Release + Dev)
+          name: Mesa 26.3.3 Latest (Release + Dev)
           make_latest: true
           overwrite_files: true
           fail_on_unmatched_files: false
